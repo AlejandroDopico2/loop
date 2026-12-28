@@ -1,0 +1,20 @@
+{
+ "etapa": "minigolfo",
+ "parcial": false,
+ "semilla": 101,
+ "arquitectura": "loop_3+6x3+3_r0",
+ "capas_efectivas": 24,
+ "parametros_totales": 97638912,
+ "parametros_ejecutados": 182693376,
+ "tokens": 267136000,
+ "flops_6nd_ejecutados": 292823866146816000,
+ "gpus": 1,
+ "gpu": "NVIDIA GeForce RTX 5080",
+ "segundos": 4087,
+ "horas_gpu": 1.14,
+ "tokens_por_s": 65370,
+ "vram_max_gb": 8.97,
+ "dataset": "rubenfb23/parametro-golfo-train",
+ "revision": "afaac338583a34e7437504a26f2bfb12f7424285",
+ "torch": "2.16.0+cu132"
+}
