@@ -84,12 +84,12 @@ def load_rows(stage: str) -> np.ndarray:
     return np.concatenate(parts) if len(parts) > 1 else parts[0]
 
 
-def lr_at(step: int, total: int) -> float:
+def lr_at(step: int, total: int, base_lr: float = LR) -> float:
     warm = max(int(total * WARMUP), 1)
     if step < warm:
-        return LR * (step + 1) / warm
+        return base_lr * (step + 1) / warm
     t = (step - warm) / max(total - warm - 1, 1)
-    return LR * (FLOOR + (1 - FLOOR) * 0.5 * (1 + math.cos(math.pi * min(t, 1))))
+    return base_lr * (FLOOR + (1 - FLOOR) * 0.5 * (1 + math.cos(math.pi * min(t, 1))))
 
 
 def save_hf(net: LoopedTransformer, out: Path, tok_path: Path) -> None:
@@ -162,6 +162,10 @@ def main() -> None:
         help="0 = Loop puro, >0 = RRT LoRA por iteración",
     )
     ap.add_argument("--lora-alpha", type=float, default=32.0)
+    ap.add_argument("--loop-order", choices=("block", "layer"), default="block")
+    ap.add_argument("--opt", choices=("adamw", "muon"), default="adamw")
+    ap.add_argument("--lr", type=float, default=LR)
+    ap.add_argument("--muon-lr", type=float, default=2e-3)
     ap.add_argument("--seed", type=int, default=SEED)
     args = ap.parse_args()
 
@@ -192,6 +196,7 @@ def main() -> None:
         num_loops=args.loops,
         lora_rank=args.lora_rank,
         lora_alpha=args.lora_alpha,
+        loop_order=args.loop_order,
         context=CTX,
     ).cuda()
 
@@ -228,17 +233,60 @@ def main() -> None:
     if not args.no_compile:
         forward = torch.compile(forward)
 
-    decay = [p for p in net.parameters() if p.dim() >= 2]
-    rest = [p for p in net.parameters() if p.dim() < 2]
-    opt = torch.optim.AdamW(
-        [
-            {"params": decay, "weight_decay": WEIGHT_DECAY},
-            {"params": rest, "weight_decay": 0.0},
-        ],
-        lr=LR,
-        betas=BETAS,
-        fused=True,
-    )
+    if args.opt == "muon":
+        muon_params = [
+            p
+            for name, p in net.named_parameters()
+            if p.dim() == 2 and name != "emb.weight"
+        ]
+        adam_decay = [
+            p
+            for name, p in net.named_parameters()
+            if (p.dim() > 2 or name == "emb.weight")
+        ]
+        adam_rest = [p for p in net.parameters() if p.dim() < 2]
+        opts: list[tuple[torch.optim.Optimizer, float]] = [
+            (
+                torch.optim.Muon(
+                    muon_params,
+                    lr=args.muon_lr,
+                    weight_decay=WEIGHT_DECAY,
+                    momentum=0.95,
+                    nesterov=True,
+                    adjust_lr_fn="match_rms_adamw",
+                ),
+                args.muon_lr,
+            ),
+            (
+                torch.optim.AdamW(
+                    [
+                        {"params": adam_decay, "weight_decay": WEIGHT_DECAY},
+                        {"params": adam_rest, "weight_decay": 0.0},
+                    ],
+                    lr=args.lr,
+                    betas=BETAS,
+                    fused=True,
+                ),
+                args.lr,
+            ),
+        ]
+    else:
+        decay = [p for p in net.parameters() if p.dim() >= 2]
+        rest = [p for p in net.parameters() if p.dim() < 2]
+        opts = [
+            (
+                torch.optim.AdamW(
+                    [
+                        {"params": decay, "weight_decay": WEIGHT_DECAY},
+                        {"params": rest, "weight_decay": 0.0},
+                    ],
+                    lr=args.lr,
+                    betas=BETAS,
+                    fused=True,
+                ),
+                args.lr,
+            )
+        ]
 
     out = args.salida
     if main_rank:
@@ -250,7 +298,9 @@ def main() -> None:
             "el resume.pt es de otra ejecución; usa otra carpeta"
         )
         net.load_state_dict(state["model"])
-        opt.load_state_dict(state["opt"])
+        saved_opts = state["opt"] if isinstance(state["opt"], list) else [state["opt"]]
+        for (opt_i, _), sd_i in zip(opts, saved_opts):
+            opt_i.load_state_dict(sd_i)
         start, elapsed = state["step"], state["elapsed"]
 
     cuts = {round(total * f): round(f * 100) for f in CHECKPOINTS}
@@ -264,9 +314,10 @@ def main() -> None:
             batch = torch.from_numpy(
                 rows[step * BATCH : (step + 1) * BATCH].astype(np.int64)
             )
-            for g in opt.param_groups:
-                g["lr"] = lr_at(step, total)
-            opt.zero_grad(set_to_none=True)
+            for opt_i, base_lr in opts:
+                for g in opt_i.param_groups:
+                    g["lr"] = lr_at(step, total, base_lr)
+                opt_i.zero_grad(set_to_none=True)
             chunks = batch[local::world].split(args.microbatch)
             for i, chunk in enumerate(chunks):
                 chunk = chunk.cuda(non_blocking=True)
@@ -284,7 +335,8 @@ def main() -> None:
                     (loss * len(chunk) / len(batch) * world).backward()
                 window += loss.detach() * len(chunk) / len(batch)
             torch.nn.utils.clip_grad_norm_(net.parameters(), CLIP)
-            opt.step()
+            for opt_i, _ in opts:
+                opt_i.step()
 
             done, steps_in_window = step + 1, steps_in_window + 1
             if done % 25 == 0 or done == total:
@@ -299,7 +351,7 @@ def main() -> None:
                     "paso": done,
                     "tokens": done * BATCH * CTX,
                     "perdida": round(mean, 4),
-                    "lr": lr_at(step, total),
+                    "lr": lr_at(step, total, opts[0][1]),
                     "tokens_por_s": round(tps),
                 }
                 if main_rank:
@@ -315,7 +367,7 @@ def main() -> None:
                 torch.save(
                     {
                         "model": net.state_dict(),
-                        "opt": opt.state_dict(),
+                        "opt": [opt_i.state_dict() for opt_i, _ in opts],
                         "step": done,
                         "total": total,
                         "elapsed": elapsed + time.time() - t0,
@@ -331,7 +383,8 @@ def main() -> None:
             "etapa": args.etapa,
             "parcial": args.pasos is not None,
             "semilla": args.seed,
-            "arquitectura": f"loop_{args.prelude}+{args.core}x{args.loops}+{args.coda}_r{args.lora_rank}",
+            "optimizador": args.opt,
+            "arquitectura": f"loop_{args.loop_order}_{args.prelude}+{args.core}x{args.loops}+{args.coda}_r{args.lora_rank}",
             "capas_efectivas": net.effective_layers,
             "parametros_totales": unique_p,
             "parametros_ejecutados": exec_p,

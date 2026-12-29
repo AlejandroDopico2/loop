@@ -285,9 +285,11 @@ class LoopedTransformer(nn.Module):
         lora_rank: int = 0,
         lora_alpha: float = 32.0,
         per_loop_norm: bool | None = None,
+        loop_order: str = "block",
         context: int = 1000,
     ) -> None:
         super().__init__()
+        assert loop_order in ("block", "layer"), f"loop_order inválido: {loop_order}"
         self.vocab = vocab
         self.width = width
         self.heads = heads
@@ -300,6 +302,7 @@ class LoopedTransformer(nn.Module):
         self.num_loops = num_loops
         self.lora_rank = lora_rank
         self.lora_alpha = lora_alpha
+        self.loop_order = loop_order
         self.per_loop_norm = (lora_rank > 0) if per_loop_norm is None else per_loop_norm
         self.effective_layers = n_prelude + n_core * num_loops + n_coda
 
@@ -358,9 +361,14 @@ class LoopedTransformer(nn.Module):
         x = self.emb(idx)
         for block in self.prelude:
             x = block(x, cos, sin)
-        for k in range(self.num_loops):
+        if self.loop_order == "block":
+            for k in range(self.num_loops):
+                for block in self.core:
+                    x = block(x, cos, sin, k)
+        else:
             for block in self.core:
-                x = block(x, cos, sin, k)
+                for k in range(self.num_loops):
+                    x = block(x, cos, sin, k)
         for block in self.coda:
             x = block(x, cos, sin)
         return F.linear(self.ln(x), self.emb.weight)
@@ -369,9 +377,14 @@ class LoopedTransformer(nn.Module):
         layers: list[dict[str, torch.Tensor]] = []
         for block in self.prelude:
             layers.append(block.export_layer_tensors())
-        for k in range(self.num_loops):
+        if self.loop_order == "block":
+            for k in range(self.num_loops):
+                for block in self.core:
+                    layers.append(block.export_layer_tensors(k))
+        else:
             for block in self.core:
-                layers.append(block.export_layer_tensors(k))
+                for k in range(self.num_loops):
+                    layers.append(block.export_layer_tensors(k))
         for block in self.coda:
             layers.append(block.export_layer_tensors())
         assert len(layers) == self.effective_layers
