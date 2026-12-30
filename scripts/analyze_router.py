@@ -1,6 +1,6 @@
 """Diagnóstico mecanicista de Looped Transformers + Core MoE entre pasadas (k=1 vs k=2).
 
-Mide sobre un lote de 16 secuencias del final de train-00000 (revisión fijada en HF Hub):
+Mide sobre un lote de 16 secuencias no vistas de train-00001 (filas >= 500k, revisión fijada en HF Hub):
 - NLL en K nominal vs K=1 forzado (dependencia real de la segunda pasada).
 - Cambio latente entre pasadas (cos_sim y norma relativa ||h2 - h1|| / ||h1||).
 - Pesos medios de DepthAttnRes y estadísticas de Rotate the Loop.
@@ -29,14 +29,14 @@ REVISION = "afaac338583a34e7437504a26f2bfb12f7424285"
 def load_diagnostic_batch(n_seqs: int = 16, ctx: int = 1000, device: torch.device | str = "cuda") -> torch.Tensor:
     path = hf_hub_download(
         repo_id=DATASET,
-        filename="data/train-00000-of-00004.parquet",
+        filename="data/train-00001-of-00004.parquet",
         repo_type="dataset",
         revision=REVISION,
     )
     pf = pq.ParquetFile(path)
-    rg = pf.read_row_group(pf.num_row_groups - 1)
+    rg = pf.read_row_group(0)
     col = "tokens" if "tokens" in rg.column_names else rg.column_names[0]
-    seqs = [x[:ctx] for x in rg[col].to_pylist() if len(x) >= ctx][-n_seqs:]
+    seqs = [x[:ctx] for x in rg[col].to_pylist() if len(x) >= ctx][:n_seqs]
     return torch.tensor(seqs, dtype=torch.long, device=device)
 
 

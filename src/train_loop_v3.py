@@ -12,12 +12,14 @@ Soporta:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import shutil
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -40,6 +42,11 @@ from modeling_loop_v3 import (
 ROOT = Path(__file__).resolve().parent.parent
 DATASET = "rubenfb23/parametro-golfo-train"
 REVISION = "afaac338583a34e7437504a26f2bfb12f7424285"
+TOKENIZER_URL = (
+    "https://raw.githubusercontent.com/cervanteslabs/parametro-golfo/"
+    "acb9580fccaf6e2a7994126c39fdbd49d94bcf63/tokenizer/spanislm-16k-baseline/tokenizer.json"
+)
+TOKENIZER_SHA256 = "05427ec66211f24c48911cfc0737fce4d4aca58e418d362741202d9639adbb55"
 STAGES = {
     "minigolfo": {"flops_budget": 6 * 97_638_912 * 499_968_000, "max_tokens": 500_000_000, "ficheros": 1},
     "golfo": {"flops_budget": 6 * 97_638_912 * 2_000_000_000, "max_tokens": 2_000_000_000, "ficheros": 4},
@@ -265,21 +272,39 @@ def lr_scale_at(step: int, total: int, warmup_steps: int, cooldown_ratio: float,
     return floor + (1.0 - floor) * (1.0 - u)
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def resolve_tokenizer_path(user_path: Path | None = None) -> Path:
-    """Valida el tokenizador al arrancar; si no existe en local, lo descarga desde Hugging Face."""
+    """Valida el tokenizador oficial (SHA-256) al arrancar; si falta, lo descarga de cervanteslabs/parametro-golfo."""
     if user_path is not None:
         if not user_path.exists():
             raise FileNotFoundError(f"No existe el fichero de tokenizador indicado: {user_path}")
         return user_path
     local_default = ROOT / "tokenizer/spanislm-16k-baseline/tokenizer.json"
-    if local_default.exists():
-        return local_default
-    downloaded = hf_hub_download(
-        repo_id="AlexDopico/minigolfo-loop-65m-16l-rotate-pure",
-        filename="ck_100/tokenizer.json",
-        repo_type="model",
-    )
-    return Path(downloaded)
+    if not local_default.exists():
+        local_default.parent.mkdir(parents=True, exist_ok=True)
+        tmp = local_default.with_suffix(".json.tmp")
+        urllib.request.urlretrieve(TOKENIZER_URL, tmp)
+        digest = _sha256_file(tmp)
+        if digest != TOKENIZER_SHA256:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"SHA-256 inesperado al descargar tokenizer.json: {digest} != {TOKENIZER_SHA256}"
+            )
+        tmp.replace(local_default)
+    else:
+        digest = _sha256_file(local_default)
+        if digest != TOKENIZER_SHA256:
+            raise RuntimeError(
+                f"SHA-256 inesperado en {local_default}: {digest} != {TOKENIZER_SHA256}"
+            )
+    return local_default
 
 
 def save_hf(net: LoopV3ForCausalLM, out: Path, tok_path: Path) -> None:
